@@ -120,6 +120,119 @@ function safeEqual(a, b) {
   return crypto.timingSafeEqual(ba, bb);
 }
 
+// ─── DATABASE REACHABILITY ────────────────────────────
+//
+// Every subsystem below handles its own read failure: it logs a line and
+// returns, so one bad cycle cannot take the service down. That is right for a
+// transient failure and wrong for a database that has gone away, because in
+// the log the two are identical — one line per cycle, same severity, forever.
+//
+// On 2026-11-19 the REST origin began answering Cloudflare 522 and this engine
+// ran for 59 hours without anything escalating: the process was up, the
+// scheduler was armed, `/` answered 200, and every cycle logged one routine
+// line. Nothing in the system was capable of noticing.
+//
+// So reachability is tracked here, in one place, independently of whatever an
+// individual read decided to do about its own error. Two consumers: /health,
+// which Render polls and which MUST fail while the database is unreachable,
+// and the log, which now says CRITICAL once instead of the same routine line
+// two hundred times.
+const DB_FAIL_ESCALATE_AFTER = 3;     // consecutive failures before CRITICAL
+const DB_HEALTH_TIMEOUT_MS   = 5000;  // a health probe must answer inside this
+// Render polls /health every few seconds. Each poll does a real read, so the
+// answer is reused briefly rather than issuing one query per poll — long
+// enough to stop it being a load source, short enough that recovery shows up
+// within one Render check interval.
+const DB_HEALTH_CACHE_MS     = 10000;
+
+const dbHealth = {
+  lastOkAt: null,
+  lastFailAt: null,
+  lastError: null,
+  consecutiveFailures: 0,
+  escalated: false,
+  probedAt: null,
+  lastResult: null,
+};
+
+// A read that fails at the gateway rather than inside Postgres comes back as an
+// HTML error page, and supabase-js puts the whole page into error.message.
+// Logged raw that is a screen of Cloudflare markup per cycle; it is also the
+// single clearest fact about the failure — the response was never JSON. Say
+// that, rather than printing the first line of someone else's error page.
+function dbErrorSummary(err) {
+  const msg = String((err && err.message) || err || 'unknown error').trim();
+  if (/^<(!doctype|html)/i.test(msg)) {
+    return 'non-JSON response (HTML error page) — the endpoint answered, the database did not';
+  }
+  return msg.split('\n')[0].slice(0, 300);
+}
+
+function recordDbOk() {
+  if (dbHealth.escalated) {
+    console.log('✅ RECOVERED: database reachable again after '
+      + dbHealth.consecutiveFailures + ' consecutive failed reads');
+  }
+  dbHealth.lastOkAt = Date.now();
+  dbHealth.consecutiveFailures = 0;
+  dbHealth.escalated = false;
+  dbHealth.lastError = null;
+}
+
+// `label` names the read that noticed. The first subsystem to fail is a useful
+// hint about what is actually broken, so it survives into the CRITICAL line.
+function recordDbFail(label, err) {
+  dbHealth.lastFailAt = Date.now();
+  dbHealth.consecutiveFailures += 1;
+  dbHealth.lastError = dbErrorSummary(err);
+  if (dbHealth.consecutiveFailures >= DB_FAIL_ESCALATE_AFTER && !dbHealth.escalated) {
+    dbHealth.escalated = true;
+    console.error('🚨 CRITICAL: ' + dbHealth.consecutiveFailures
+      + ' consecutive database reads have failed (first noticed by ' + label + '). '
+      + 'Last success: ' + (dbHealth.lastOkAt ? new Date(dbHealth.lastOkAt).toISOString() : 'never since boot')
+      + '. Latest error: ' + dbHealth.lastError
+      + '. /health is answering 503 — nothing is being published, settled or emailed until this clears.');
+  }
+}
+
+// Deliberately a real query, not a connection test. The production failure was
+// a live gateway over a dead origin: it answers 401 and 404 without touching
+// Postgres, and only hangs once a request actually needs a row. Anything that
+// stopped short of a row would have reported this outage as healthy.
+async function probeDatabase() {
+  const fresh = dbHealth.probedAt !== null
+    && (Date.now() - dbHealth.probedAt) < DB_HEALTH_CACHE_MS;
+  if (fresh && dbHealth.lastResult) return dbHealth.lastResult;
+
+  let timer;
+  let result;
+  try {
+    const timeout = new Promise((_, reject) => {
+      timer = setTimeout(
+        () => reject(new Error('health probe exceeded ' + DB_HEALTH_TIMEOUT_MS + 'ms')),
+        DB_HEALTH_TIMEOUT_MS);
+    });
+    const { error } = await Promise.race([
+      supabase.from('tips').select('id').limit(1),
+      timeout,
+    ]);
+    if (error) throw error;
+    recordDbOk();
+    result = { ok: true };
+  } catch (e) {
+    recordDbFail('health probe', e);
+    result = { ok: false, error: dbErrorSummary(e) };
+  } finally {
+    // Promise.race leaves the loser pending; without this the timer holds the
+    // event loop open for its full duration after every healthy probe.
+    clearTimeout(timer);
+  }
+
+  dbHealth.probedAt = Date.now();
+  dbHealth.lastResult = result;
+  return result;
+}
+
 // ─── PAGINATED SELECT ─────────────────────────────────────────
 // PostgREST caps every response at 1000 rows. Any query whose result
 // set can grow past that MUST paginate or it truncates silently — which
@@ -6292,7 +6405,12 @@ const RATE_WINDOW  = 60 * 1000;
 // Raised instead, which keeps the ceiling and moves it above anything Stripe
 // would plausibly send.
 const RATE_LIMIT_WEBHOOK = 300;
+const RATE_LIMIT_HEALTH  = 600;
 function limitForPath(pathname) {
+  // /health is polled by Render on a fixed interval and must never be the
+  // request that gets throttled — a 429 there reads as an unhealthy service.
+  // It is cheap and cached, so a generous ceiling costs nothing.
+  if (pathname === '/health') return RATE_LIMIT_HEALTH;
   return pathname === '/stripe/webhook' ? RATE_LIMIT_WEBHOOK : RATE_LIMIT;
 }
 
@@ -6419,9 +6537,33 @@ const server = http.createServer((req, res) => { (async () => {
     return;
   }
 
+  // Liveness only. This used to report the model version, the cache date and
+  // the day's RapidAPI call count to anyone who asked — free reconnaissance
+  // that served nobody but the operator. The same figures are still available
+  // on /admin/cache-status, behind the admin key.
   if (url.pathname === '/') {
     res.writeHead(200, { ...cors, 'Content-Type': 'text/plain' });
-    res.end(`The Tipster Engine v${MODEL_VERSION} | Cache: ${sofascoreCache.fetchedDate || 'not fetched'} | API calls today: ${rapidApiCallCount}`);
+    res.end('The Tipster Engine');
+    return;
+  }
+
+  // Readiness, and the thing Render polls. A process that is up but cannot
+  // read a row is not a healthy service, and answering 200 for it is precisely
+  // what let a 59-hour outage pass unnoticed. Unauthenticated on purpose: a
+  // health check that needs a secret is one Render cannot make. It discloses
+  // whether the database answers and when it last did, and nothing else.
+  if (url.pathname === '/health') {
+    const probe = await probeDatabase();
+    const body = {
+      ok: probe.ok,
+      database: probe.ok ? 'reachable' : 'unreachable',
+      consecutiveFailures: dbHealth.consecutiveFailures,
+      lastOkAt: dbHealth.lastOkAt ? new Date(dbHealth.lastOkAt).toISOString() : null,
+    };
+    if (!probe.ok) body.error = probe.error;
+    res.writeHead(probe.ok ? 200 : 503,
+      { ...cors, 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+    res.end(JSON.stringify(body));
     return;
   }
 
