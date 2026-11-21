@@ -172,6 +172,7 @@ function recordDbOk() {
   if (dbHealth.escalated) {
     console.log('✅ RECOVERED: database reachable again after '
       + dbHealth.consecutiveFailures + ' consecutive failed reads');
+    lastSkipNoticeAt = null;
   }
   dbHealth.lastOkAt = Date.now();
   dbHealth.consecutiveFailures = 0;
@@ -193,6 +194,58 @@ function recordDbFail(label, err) {
       + '. Latest error: ' + dbHealth.lastError
       + '. /health is answering 503 — nothing is being published, settled or emailed until this clears.');
   }
+}
+
+// Back off instead of hammering a database that is already struggling.
+//
+// The November outage was not a database that went away: Postgres was alive
+// the whole time and answering, just far too slowly -- a bare pg_settings
+// lookup took 12 seconds, PostgREST could not refresh its schema cache, and
+// Realtime reported its pool "cannot serve them fast enough". Every request
+// that timed out still held a connection while it did.
+//
+// The engine was a large part of what kept it there. processAdminJobs polls
+// every 30 seconds, closing lines every 5 minutes, generation every 15, and
+// none of them asked whether the last attempt had worked: for 59 hours it
+// re-entered a pool it was helping to exhaust. A struggling database needs
+// less load, not the same load retried.
+//
+// So once the failures are consecutive, the pollers stand down for a doubling
+// interval, capped. The heartbeat below keeps probing on its own schedule, so
+// recovery is still noticed within a minute without anything else retrying.
+const DB_BACKOFF_BASE_MS      = 60 * 1000;
+const DB_BACKOFF_CAP_MS       = 15 * 60 * 1000;
+// Probed on its own timer rather than only when /health is called, so the
+// backoff and the CRITICAL line do not depend on anyone polling the endpoint.
+const DB_HEARTBEAT_MS         = 60 * 1000;
+
+function dbBackoffActive() {
+  if (dbHealth.consecutiveFailures < DB_FAIL_ESCALATE_AFTER) return false;
+  if (dbHealth.lastFailAt === null) return false;
+  const doublings = dbHealth.consecutiveFailures - DB_FAIL_ESCALATE_AFTER;
+  const wait = Math.min(DB_BACKOFF_BASE_MS * Math.pow(2, doublings), DB_BACKOFF_CAP_MS);
+  return (Date.now() - dbHealth.lastFailAt) < wait;
+}
+
+// Wraps a scheduled job so it does not run while backing off. Named so the
+// skip is greppable in the log, but logged only once per backoff window --
+// a skip notice every 30 seconds is the noise this is meant to remove.
+let lastSkipNoticeAt = null;
+function skipWhileDbDown(label, fn) {
+  return () => {
+    if (dbBackoffActive()) {
+      const quiet = lastSkipNoticeAt !== null
+        && (Date.now() - lastSkipNoticeAt) < DB_BACKOFF_CAP_MS;
+      if (!quiet) {
+        lastSkipNoticeAt = Date.now();
+        console.warn('⏸  standing down while the database is unreachable: '
+          + label + ' and the other scheduled jobs are paused. The heartbeat '
+          + 'keeps probing; everything resumes on the first successful read.');
+      }
+      return undefined;
+    }
+    return fn();
+  };
 }
 
 // Deliberately a real query, not a connection test. The production failure was
@@ -7315,7 +7368,8 @@ process.on('uncaughtException', (err) => {
   await settleResults().catch(guard('Startup settle'));
 
   // Start 15-min tip generation cycle
-  setInterval(() => runEngine().catch(guard('Scheduled runEngine')), 15 * 60 * 1000);
+  setInterval(skipWhileDbDown('tip generation',
+    () => runEngine().catch(guard('Scheduled runEngine'))), 15 * 60 * 1000);
   await runEngine().catch(guard('Startup runEngine'));
 
   // Closing line capture, every 5 minutes.
@@ -7330,10 +7384,18 @@ process.on('uncaughtException', (err) => {
   // costs one metered call per tip — bounded by the number of tips published,
   // not by how often it runs. The RapidAPI daily budget guard applies to these
   // calls like any other.
-  setInterval(() => captureClosingLines().catch(guard('Closing line capture')), 5 * 60 * 1000);
+  setInterval(skipWhileDbDown('closing line capture',
+    () => captureClosingLines().catch(guard('Closing line capture'))), 5 * 60 * 1000);
   await captureClosingLines().catch(guard('Startup closing line capture'));
 
+  // The heartbeat. Owns dbHealth, so the backoff above and the CRITICAL line
+  // work whether or not anything is polling /health. Cheap: one indexed read a
+  // minute, and probeDatabase caches within the window anyway.
+  setInterval(() => probeDatabase().catch(guard('Database heartbeat')), DB_HEARTBEAT_MS);
+  probeDatabase().catch(guard('Startup database heartbeat'));
+
   startScheduler();
-  setInterval(() => processAdminJobs().catch(guard('Scheduled admin jobs')), 30 * 1000);
+  setInterval(skipWhileDbDown('admin job polling',
+    () => processAdminJobs().catch(guard('Scheduled admin jobs'))), 30 * 1000);
   processAdminJobs().catch(guard('Startup admin jobs'));
 })();
