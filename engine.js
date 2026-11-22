@@ -3784,6 +3784,82 @@ const scoreCache = {};
 // Kept next to the check that uses it so the two cannot drift apart.
 const NOT_PLAYED_OUT = /abandon|cancel|postpon|walkover|award|retire|interrupt|suspend|coverage lost/i;
 
+// Whether a fixture the feed LISTED is safe to read a final score off.
+//
+// fetchSofascoreResult applies the two checks below to /matches/detail. The
+// last-matches paths in the settler read `homeScore.current` straight off a
+// listed event and applied neither, so every outcome the reject-list above
+// exists to catch — abandoned, postponed, walkover, retired, and a match
+// still in play — was settled against whatever score the feed happened to be
+// carrying at the time.
+//
+// Three answers, not two. A listing that carries no status at all is "could
+// not tell", which is not the same as "not finished": the caller can spend one
+// /matches/detail call on it rather than leave a gradeable tip pending.
+function listedFixturePlayedOut(ev) {
+  const status = (ev && ev.status) || {};
+  const desc   = String(status.description || '');
+  if (!desc && !status.type && status.code === undefined) {
+    return { ok: false, known: false, why: 'the listed fixture carries no status' };
+  }
+  const isFinished = status.type === 'finished' || desc === 'Ended' || status.code === 100;
+  if (!isFinished) {
+    return { ok: false, known: true,
+             why: `status is "${desc || status.type}", not finished` };
+  }
+  if (NOT_PLAYED_OUT.test(desc)) {
+    return { ok: false, known: true,
+             why: `status "${desc}" — the match did not play out` };
+  }
+  return { ok: true, known: true, why: '' };
+}
+
+// How far a candidate fixture's kick-off may sit from the tip's own before it
+// is treated as a different fixture.
+//
+// Both values originate in the same upstream field — a tip's event_time is
+// written from commence_time, which is built from the feed's startTimestamp —
+// so a genuine match agrees to the minute. Twelve hours is slack for a feed
+// that revises a kick-off, and still well inside the gap between two meetings
+// of the same two teams. That gap is the point: NHL and NBA sides meet several
+// times a season and occasionally on consecutive days, which is exactly the
+// collision a name-only lookup walks into.
+const FIXTURE_DRIFT_TOLERANCE_MS = 12 * 60 * 60 * 1000;
+
+// Whether a candidate fixture is the one the tip was actually written about.
+//
+// The name-matching settlement paths searched three pages of last-matches for
+// a pair of team names and took the first hit, with no date check of any kind.
+// Two teams that meet twice in a season produce two hits, and the first in
+// feed order is not the right one half the time.
+//
+// Returns a reason rather than a bare false, because the reason is the only
+// thing that distinguishes "that was last week's meeting" from "this feed
+// gave me no date to check", and those want different handling.
+function sameFixture(tipEventTime, ev) {
+  // new Date(null) is the epoch, not an invalid date, so a tip with no
+  // event_time would otherwise be compared against 1 January 1970 — which
+  // rejects every real fixture for the wrong reason and would match a 1970
+  // one. Absent has to be absent before it is parsed.
+  const want = tipEventTime ? new Date(tipEventTime).getTime() : NaN;
+  if (!Number.isFinite(want)) {
+    return { ok: false, why: 'the tip has no usable event_time to check against' };
+  }
+  const ts  = ev && ev.startTimestamp;
+  const got = (typeof ts === 'number' && ts > 0) ? ts * 1000
+            : (ev && ev.commence_time)           ? new Date(ev.commence_time).getTime()
+            : NaN;
+  if (!Number.isFinite(got)) {
+    return { ok: false, why: 'the candidate fixture carries no start time' };
+  }
+  const driftMs = Math.abs(got - want);
+  if (driftMs > FIXTURE_DRIFT_TOLERANCE_MS) {
+    return { ok: false, why: `candidate kicks off ${(driftMs / 3600000).toFixed(1)}h from `
+      + `the tip's fixture (${new Date(got).toISOString()} vs ${new Date(want).toISOString()})` };
+  }
+  return { ok: true, why: '' };
+}
+
 async function fetchSofascoreResult(eventId) {
   if (scoreCache[eventId]) return scoreCache[eventId];
 
@@ -4223,9 +4299,23 @@ async function settleResultsInner() {
                 }
                 const lev = ldEvents.find(e => String(e.id) === String(eventId));
                 if (lev) {
-                  homeScore = lev.homeScore?.current ?? lev.homeScore?.normaltime ?? null;
-                  awayScore = lev.awayScore?.current ?? lev.awayScore?.normaltime ?? null;
-                  if (homeScore !== null) console.log(`  📊 Score from last-matches by id [${eventId}]: ${homeScore}-${awayScore}`);
+                  // Matched on the id, so this is certainly the right fixture.
+                  // That was never the question here — the score on a listed
+                  // event is only a final score if the match played out, and
+                  // this path took it unconditionally.
+                  const played = listedFixturePlayedOut(lev);
+                  if (played.ok) {
+                    homeScore = lev.homeScore?.current ?? lev.homeScore?.normaltime ?? null;
+                    awayScore = lev.awayScore?.current ?? lev.awayScore?.normaltime ?? null;
+                    if (homeScore !== null) console.log(`  📊 Score from last-matches by id [${eventId}]: ${homeScore}-${awayScore}`);
+                  } else {
+                    // Nothing further to ask: /matches/detail is what sent us
+                    // down this branch and it already came back empty. Leave
+                    // the tip pending so the 72-hour rule stays the one place
+                    // a void is decided.
+                    console.error(`🚨 [${tip.tip_ref}] not settling on the last-matches score `
+                      + `for event ${eventId}: ${played.why}`);
+                  }
                 }
               }
             } catch(e2) { console.log(`  ⚠️ last-matches fallback failed: ${e2.message}`); }
@@ -4242,8 +4332,13 @@ async function settleResultsInner() {
 
         // Step 1: check live cache (upcoming/in-progress games)
         const cachedEvents = sofascoreCache.events[sport.key] || [];
+        // The date condition is not decoration. This cache holds every
+        // upcoming and in-progress fixture in the league, so two meetings of
+        // the same two teams both match on names, and the one this returned
+        // was whichever the feed listed first.
         let cachedEvent = cachedEvents.find(e =>
           nameMatch(e.home_team, tip.home_team) && nameMatch(e.away_team, tip.away_team)
+          && sameFixture(tip.event_time, e).ok
         );
 
         // Step 2: if not in live cache, fetch last matches from tournament (finished games drop out of next-matches)
@@ -4265,16 +4360,45 @@ async function settleResultsInner() {
                 if ((lastData?.events || []).length === 0) break;
                 await new Promise(r => setTimeout(r, 200));
               }
-              const found = lastEvents.find(e => {
+              const named = lastEvents.filter(e => {
                 const ht = e.homeTeam?.name || e.home_team || '';
                 const at = e.awayTeam?.name || e.away_team || '';
                 return nameMatch(ht, tip.home_team) && nameMatch(at, tip.away_team);
               });
+
+              // A name match is not a fixture match, and this search is three
+              // pages deep into past results. Two teams that meet twice in a
+              // season produce two hits; the old code took the first in feed
+              // order and settled the tip against it.
+              const dated = named.filter(e => sameFixture(tip.event_time, e).ok);
+              if (dated.length > 1) {
+                console.error(`🚨 UNGRADEABLE [${tip.tip_ref}] ${dated.length} fixtures named `
+                  + `"${tip.home_team}" v "${tip.away_team}" sit within `
+                  + `${FIXTURE_DRIFT_TOLERANCE_MS / 3600000}h of this tip's kick-off — cannot tell `
+                  + `them apart, left pending for manual review`);
+              } else if (!dated.length && named.length) {
+                console.error(`🚨 [${tip.tip_ref}] ${named.length} fixture(s) named `
+                  + `"${tip.home_team}" v "${tip.away_team}" in last-matches, none of them this `
+                  + `tip's: ${named.map(e => sameFixture(tip.event_time, e).why).join('; ')} — `
+                  + `left pending rather than settled against the wrong meeting`);
+              }
+              // Exactly one, or none. An ambiguous answer is not an answer.
+              const found = dated.length === 1 ? dated[0] : null;
               if (found) {
                 console.log(`✅ Found in last matches: ${tip.home_team} vs ${tip.away_team} (id: ${found.id})`);
-                // Extract score directly from event object — /matches/detail 204s on finished games
-                const hs  = found.homeScore?.current ?? found.homeScore?.normaltime ?? null;
-                const as_ = found.awayScore?.current ?? found.awayScore?.normaltime ?? null;
+                // Extract score directly from event object — /matches/detail 204s on finished games.
+                // Only if it played out: a listing carries the score as it
+                // stood when play stopped, and an abandoned 1-0 is
+                // indistinguishable from a real one. Where the status is
+                // missing or says otherwise, both stay null and the
+                // fetchSofascoreResult call below applies the full check.
+                const played = listedFixturePlayedOut(found);
+                if (!played.ok && played.known) {
+                  console.error(`🚨 [${tip.tip_ref}] not reading the last-matches score for `
+                    + `event ${found.id}: ${played.why}`);
+                }
+                const hs  = played.ok ? (found.homeScore?.current ?? found.homeScore?.normaltime ?? null) : null;
+                const as_ = played.ok ? (found.awayScore?.current ?? found.awayScore?.normaltime ?? null) : null;
                 // Backfill event_id regardless.
                 //
                 // This is what stops the next pass paying for the same lookup:
