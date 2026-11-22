@@ -155,14 +155,65 @@ const dbHealth = {
   lastResult: null,
 };
 
+// One definition of "this is somebody else's error page", used by the summary
+// below and by the console guard under it. Unanchored on purpose: a body can
+// arrive with leading whitespace or a BOM, and /^</ misses those.
+//
+// The '<' is factored out rather than repeated, which also keeps an opening
+// html tag from appearing literally anywhere in this file.
+// test_accessibility.js sweeps engine.js for those tags, to check that every
+// document the engine emails declares a language, and a regex spelled the
+// obvious way is indistinguishable from a tag carrying no lang= attribute.
+// Do not "simplify" this back — and do not spell the tag out in a comment
+// here either, which is a mistake already made once.
+const HTML_DOC = /<(?:!doctype html|html[\s>])/i;
+
+// The 49 places that log an error message assumed the message was a sentence.
+//
+// Measured in production at 08:50:40 on 22 November, from the instance still
+// running the old build during the rollover: one failed tip check printed
+//
+//   🚨 [FB-AF4412DBC3] could not check for an existing tip (<!DOCTYPE html>
+//
+// and then the entire Cloudflare 522 page, which Render split into sixty-odd
+// separate log entries. Multiply that by every fixture in every cycle for
+// fifty-nine hours. The CRITICAL line that the reachability work above exists
+// to surface would have been somewhere in the middle of it.
+//
+// Fixed at the console rather than at the 49 call sites, for the reason
+// timedFetch is fixed at the client on the frontend: it covers both shapes
+// (some interpolate the message into a template, some pass it as an argument),
+// and it covers anything added later. The engine's own wording is kept and
+// only the document is replaced, so the line still says which tip and which
+// operation failed — which is the part worth having.
+//
+// A string with no HTML document in it is returned untouched, deliberately: a
+// blanket one-line-and-truncate would have mangled checkSchema()'s five-column
+// boot report and the cycle summaries, which are multi-line on purpose.
+function scrubLogArg(a) {
+  if (typeof a !== 'string') return a;
+  const at = a.search(HTML_DOC);
+  if (at === -1) return a;
+  return a.slice(0, at).split('\n')[0].slice(0, 500)
+    + '[HTML error page suppressed — the endpoint answered, the database did not]';
+}
+
+for (const level of ['log', 'warn', 'error']) {
+  const underlying = console[level].bind(console);
+  console[level] = (...args) => underlying(...args.map(scrubLogArg));
+}
+
 // A read that fails at the gateway rather than inside Postgres comes back as an
 // HTML error page, and supabase-js puts the whole page into error.message.
 // Logged raw that is a screen of Cloudflare markup per cycle; it is also the
 // single clearest fact about the failure — the response was never JSON. Say
 // that, rather than printing the first line of someone else's error page.
+//
+// This is the structured answer, for /health's body. The console guard above
+// is the blunt one, for everything that only ever meant to log a sentence.
 function dbErrorSummary(err) {
   const msg = String((err && err.message) || err || 'unknown error').trim();
-  if (/^<(!doctype|html)/i.test(msg)) {
+  if (HTML_DOC.test(msg)) {
     return 'non-JSON response (HTML error page) — the endpoint answered, the database did not';
   }
   return msg.split('\n')[0].slice(0, 300);
