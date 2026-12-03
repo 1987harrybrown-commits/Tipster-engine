@@ -122,7 +122,7 @@ if (!UNSUB_SECRET) throw new Error('FATAL: set UNSUB_SECRET (or STRIPE_WEBHOOK_S
 // Displayed everywhere the version is shown, so the banner, the HTTP root and
 // the stamp on a tip cannot drift apart — they were six separate string
 // literals before this.
-const MODEL_VERSION        = '11.0';
+const MODEL_VERSION        = '11.0';  // v11.1 changes are settlement/infra only — model unchanged
 const RAPIDAPI_HOST        = 'sofascore.p.rapidapi.com';
 const SOFASCORE_BASE       = `https://${RAPIDAPI_HOST}`;
 
@@ -646,7 +646,11 @@ let rapidApiBudgetWarned = false;
 // RAPIDAPI_DAILY_BUDGET to match the plan; the default is deliberately well
 // above a normal day (a full morning fetch plus a midday reprice) so it only
 // ever fires on something going wrong.
-const RAPIDAPI_DAILY_BUDGET = parseInt(process.env.RAPIDAPI_DAILY_BUDGET || '1500', 10);
+// v11.1: 1500 was far above the plan. The Sofascore PRO plan is 10,000 calls a
+// month, the engine was spending ~700 a day, and the quota ran out on 22 Nov.
+// 320/day keeps a 31-day month under 10,000. Settlement now reads ESPN first,
+// which takes most of the old spend off RapidAPI entirely.
+const RAPIDAPI_DAILY_BUDGET = parseInt(process.env.RAPIDAPI_DAILY_BUDGET || '320', 10);
 
 // 22 hours: comfortably past the ~18h overnight gap that normal operation
 // produces, comfortably short of a full day. Anything above this means a fetch
@@ -4005,6 +4009,112 @@ function sameFixture(tipEventTime, ev) {
   return { ok: true, why: '' };
 }
 
+// ─── FREE FINAL SCORES FROM ESPN (v11.1) ─────────────────────
+// The settler asked Sofascore about every tip whose kick-off had passed, every
+// hour — including games still in play, which cost a /matches/detail call each
+// time and then a get-seasons + three pages of last-matches when that came back
+// empty. That is most of the ~700 RapidAPI calls a day the engine was making
+// against a PRO plan that ran out on 22 November.
+//
+// ESPN's public scoreboard has the same final scores for every league we tip,
+// with no key and no quota. It was used to regrade the whole v10 record on 3 Dec
+// 2026 and matched 806 of 811 tips. So it is asked first, and Sofascore only
+// when ESPN cannot identify the fixture at all.
+//
+// Three answers: { final: true, homeScore, awayScore } settles; { final: false }
+// means ESPN has the game and it is not over, so do not spend a Sofascore call
+// asking the same question; null means ESPN could not say, so fall back.
+const ESPN_LEAGUE_PATH = {
+  'NHL': 'hockey/nhl', 'NBA': 'basketball/nba',
+  'Premier League': 'soccer/eng.1', 'La Liga': 'soccer/esp.1', 'Bundesliga': 'soccer/ger.1',
+  'Serie A': 'soccer/ita.1', 'Ligue 1': 'soccer/fra.1', 'Champions League': 'soccer/uefa.champions',
+};
+// Football 1X2 settles on 90 minutes, so extra time and penalties are not a
+// final we can use — those fall back to Sofascore, which reads normaltime.
+const ESPN_FINAL_STATES = {
+  football: /^STATUS_(FULL_TIME|FINAL)$/,
+  other:    /^STATUS_FINAL(_OT|_SO)?$/,
+};
+const espnBoardCache = new Map();   // `${path}|${yyyymmdd}` -> { at, games }
+const ESPN_BOARD_TTL_MS = 10 * 60 * 1000;
+
+async function espnScoreboard(path, ymd) {
+  const k = `${path}|${ymd}`;
+  const hit = espnBoardCache.get(k);
+  if (hit && Date.now() - hit.at < ESPN_BOARD_TTL_MS) return hit.games;
+  const r = await fetch(`https://site.web.api.espn.com/apis/site/v2/sports/${path}/scoreboard?dates=${ymd}&limit=200`);
+  if (!r.ok) throw new Error(`ESPN HTTP ${r.status}`);
+  const j = await r.json();
+  const games = (j.events || []).map(e => {
+    const c = (e.competitions || [])[0] || {};
+    return {
+      start: new Date(e.date).getTime(),
+      done:  !!e.status?.type?.completed,
+      state: e.status?.type?.name || '',
+      teams: (c.competitors || []).map(t => ({
+        names: [t.team?.displayName, t.team?.shortDisplayName, t.team?.name, t.team?.location].filter(Boolean),
+        score: Number(t.score?.value ?? t.score),
+      })),
+    };
+  });
+  if (espnBoardCache.size > 200) espnBoardCache.clear();
+  espnBoardCache.set(k, { at: Date.now(), games });
+  return games;
+}
+
+// Strongest name match wins (exact, then containment, then a shared word), and a
+// tie is no match — so "Manchester United" cannot land on "Manchester City".
+function espnTeamIdx(game, name) {
+  const norm = s => String(s || '').normalize('NFD').replace(/[̀-ͯ]/g, '')
+    .toLowerCase().replace(/[^a-z0-9 ]/g, ' ').replace(/\s+/g, ' ').trim();
+  let best = -1, bestScore = 0, tie = false;
+  game.teams.forEach((t, i) => {
+    let sc = 0;
+    for (const n of t.names) {
+      const a = norm(n), b = norm(name);
+      if (!a || !b) continue;
+      const s = a === b ? 3 : (a.includes(b) || b.includes(a)) ? 2 : nameMatch(n, name) ? 1 : 0;
+      if (s > sc) sc = s;
+    }
+    if (sc > bestScore) { best = i; bestScore = sc; tie = false; }
+    else if (sc && sc === bestScore) tie = true;
+  });
+  return tie ? -1 : best;
+}
+
+async function espnFinalScore(tip) {
+  const path = ESPN_LEAGUE_PATH[tip.league];
+  if (!path || !tip.event_time) return null;
+  const kick = new Date(tip.event_time).getTime();
+  if (!Number.isFinite(kick)) return null;
+  const ymd = (tz) => new Intl.DateTimeFormat('en-CA', { timeZone: tz, year: 'numeric', month: '2-digit', day: '2-digit' })
+    .format(new Date(kick)).replace(/-/g, '');
+  try {
+    let cands = [];
+    for (const d of new Set([ymd('America/New_York'), ymd('UTC'), ymd('Europe/London')])) {
+      cands = cands.concat(await espnScoreboard(path, d));
+    }
+    const hits = cands.filter(g => {
+      if (Math.abs(g.start - kick) > 6 * 3600e3) return false;
+      const h = espnTeamIdx(g, tip.home_team), a = espnTeamIdx(g, tip.away_team);
+      return h >= 0 && a >= 0 && h !== a;
+    });
+    const uniq = [...new Map(hits.map(g => [`${g.start}|${g.teams.map(t => t.names[0]).join()}`, g])).values()];
+    if (uniq.length !== 1) return null;
+    const g = uniq[0];
+    if (!g.done) return { final: false, state: g.state };
+    const ok = (tip.sport === 'Football' ? ESPN_FINAL_STATES.football : ESPN_FINAL_STATES.other).test(g.state);
+    if (!ok) return null;   // ended some other way — let the Sofascore path and its reject-list decide
+    const homeScore = g.teams[espnTeamIdx(g, tip.home_team)].score;
+    const awayScore = g.teams[espnTeamIdx(g, tip.away_team)].score;
+    if (!Number.isFinite(homeScore) || !Number.isFinite(awayScore)) return null;
+    return { final: true, homeScore, awayScore };
+  } catch (e) {
+    console.log(`  ⚠️ ESPN result lookup failed [${tip.tip_ref}]: ${e.message} — falling back to Sofascore`);
+    return null;
+  }
+}
+
 async function fetchSofascoreResult(eventId) {
   if (scoreCache[eventId]) return scoreCache[eventId];
 
@@ -4413,6 +4523,17 @@ async function settleResultsInner() {
 
       let homeScore = null, awayScore = null;
 
+      // v11.1: ESPN first — free. Sofascore only when ESPN cannot identify the game.
+      const espn = await espnFinalScore(tip);
+      if (espn && !espn.final) {
+        await noResult(`Not finished yet (ESPN: ${espn.state})`);
+        continue;
+      }
+      if (espn && espn.final) {
+        homeScore = espn.homeScore;
+        awayScore = espn.awayScore;
+        console.log(`  📊 Score from ESPN [${tip.tip_ref}]: ${homeScore}-${awayScore}`);
+      } else {
       // Use stored event_id for direct Sofascore lookup — no name matching needed
       const eventId = tip.event_id;
       if (eventId) {
@@ -4590,6 +4711,8 @@ async function settleResultsInner() {
           awayScore = result.awayScore;
         }
       }
+
+      } // end Sofascore fallback
 
       if (homeScore === null || awayScore === null) { await noResult('No score returned'); continue; }
 
