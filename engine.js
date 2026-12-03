@@ -1,5 +1,5 @@
 // ============================================================
-// THE TIPSTER EDGE — Engine v9.9 (Sofascore Edition)
+// THE TIPSTER EDGE — Engine v11.0 (Sofascore Edition)
 // ============================================================
 // Data source:  Sofascore via RapidAPI (single source of truth)
 // Schedule:
@@ -9,7 +9,7 @@
 //   Results settle → every 60 minutes
 //   Emails         → Pro 07:00, Free 08:30, Saturday 08:00 UK
 //
-// STRICT RULES ENGINE — target ROI: 30%+
+// STRICT RULES ENGINE
 //   Sports:  Ice Hockey (primary), Basketball (primary), Football (secondary)
 //   Markets: H2H win markets + Overs (secondary, stricter rules)
 //   Odds:    insight from INSIGHT_ODDS_MIN 1.05 | staked from BET_ODDS_MIN 1.35
@@ -56,6 +56,22 @@
 //   [FIX] updateStatsCache moved out of the settle loop.
 //   [SEC] /stripe/portal and /verify-pro now require a valid JWT.
 //   [ADD] /admin/resettle route (admin.html has always called it).
+//
+// v11.0 — RECORD RESTART (3 Dec 2026)
+//   The v9.9/v10.0 record was archived to archive_v10_* tables and the live
+//   tables cleared. 226 of its 811 graded tips had been settled mid-game before
+//   the 22 Nov settler fix; archive_v10_tips.corrected_status holds the
+//   ESPN-verified result for every one. Corrected, it ran -9% on staked tips.
+//   [CHG] Staking: flat 1u, and only when 0 < edge <= STAKE_EDGE_MAX_PP (5).
+//         Edges above that lost 8.5% over 245 tips — the model, not the
+//         market, was wrong. Everything else publishes as insight.
+//         This supersedes the quarter-Kelly lines above.
+//   [FIX] NHL goalies. /v1/score has no startingGoalie field, so the goalie
+//         adjustment had never run. Starters are now projected from
+//         gamecenter goalieComparison, with the backup on a back-to-back.
+//   [ADD] NBA back-to-back penalty (NBA_B2B_PENALTY_PTS) and the ESPN injury
+//         count in tip notes.
+//   [ADD] Closing-line value logged with the stats — the KPI for v11.
 // ============================================================
 
 const { createClient } = require('@supabase/supabase-js');
@@ -106,7 +122,7 @@ if (!UNSUB_SECRET) throw new Error('FATAL: set UNSUB_SECRET (or STRIPE_WEBHOOK_S
 // Displayed everywhere the version is shown, so the banner, the HTTP root and
 // the stamp on a tip cannot drift apart — they were six separate string
 // literals before this.
-const MODEL_VERSION        = '10.0';
+const MODEL_VERSION        = '11.0';
 const RAPIDAPI_HOST        = 'sofascore.p.rapidapi.com';
 const SOFASCORE_BASE       = `https://${RAPIDAPI_HOST}`;
 
@@ -463,6 +479,9 @@ const PUBLISH_FOOTBALL_OVERS = false;
 //   ODDS_ELITE_MAX    — maximum odds published
 const INSIGHT_ODDS_MIN  = 1.05; // Show from here — heavy favs shown as insight
 const BET_ODDS_MIN      = 1.35; // Minimum odds for a real bet
+// v11.0 — see applyStrictRules. Stake only 0 < edge <= this many points.
+const STAKE_EDGE_MAX_PP = parseFloat(process.env.STAKE_EDGE_MAX_PP || '5');
+const FLAT_STAKE_UNITS  = 1;
 const ODDS_CORE_MAX     = 5.00;  // unused — there is no core/elite split in the code
 const ODDS_ELITE_MAX    = 10.0;
 
@@ -1522,6 +1541,9 @@ async function fetchFootballStats() {
 
   // Pre-load NBA team stats once — all 30 teams in 1-2 API calls
   await fetchNBAAllTeamStats();
+
+  // v11.0: back-to-backs and injury report for the NBA model
+  await fetchNBAContext();
 }
 
 // ═══════════════════════════════════════════════════════════════
@@ -1768,78 +1790,105 @@ let nhlAllTeamsCacheDate = '';
 const nhlGoalieCache = {};
 let nhlGoalieCacheDate = '';
 
-// ─── FETCH TODAY'S NHL GOALIE STARTERS ───────────────────────
-// Uses api-web.nhle.com/v1/score/{date} which includes startingGoalie
-// pre-game — boxscore (FUT state) has no player data before puck drop.
+// ─── FETCH TODAY'S NHL GOALIE STARTERS (PROJECTED) ───────────
+// v11.0. The previous version read `startingGoalie` off /v1/score/{date}. That
+// field does not exist: checked against the live feed on 3 Dec 2026, each team
+// object carries id|name|abbrev|record|logo|odds and nothing else. So the cache
+// was empty on every run from 26 April onwards and all 305 NHL tips since then
+// carried "No goalie data" — the goalie adjustment never ran once.
+//
+// The NHL publishes no confirmed starter before puck drop. What it does publish,
+// per game, is /v1/gamecenter/{id}/landing → matchup.goalieComparison, which
+// lists each team's goalies with games played, save % and GAA. The starter is
+// projected from that:
+//
+//   - normally the goalie with the most games played (the No. 1);
+//   - if the team also played YESTERDAY, the goalie with the second-most games
+//     played. Teams almost always rest their No. 1 on the second night of a
+//     back-to-back, and that is exactly the case the market is slowest to price.
+//
+// isConfirmed is false on every entry, and the note says "proj." so nobody
+// mistakes a projection for a confirmation.
 async function fetchNHLGoalieData() {
   const today = new Date().toLocaleDateString('en-CA', { timeZone: 'Europe/London' });
   if (nhlGoalieCacheDate === today && Object.keys(nhlGoalieCache).length > 0) return;
 
-  try {
-    const scoreRes = await fetch(`https://api-web.nhle.com/v1/score/${today}`, {
-      headers: { 'User-Agent': 'TipsterEdge/1.0' }
-    });
-    if (!scoreRes.ok) {
-      console.log(`  🥅 NHL score endpoint unavailable (HTTP ${scoreRes.status})`);
-      nhlGoalieCacheDate = today;
-      return;
-    }
-    const scoreData = await scoreRes.json();
-    const games = scoreData.games || [];
+  const nhlGet = async (path) => {
+    const r = await fetch(`https://api-web.nhle.com${path}`, { headers: { 'User-Agent': 'TipsterEdge/1.0' } });
+    if (!r.ok) throw new Error(`HTTP ${r.status} on ${path}`);
+    return r.json();
+  };
+  const teamNameOf = (t) => t?.name?.default || t?.commonName?.default || t?.placeName?.default || '';
 
+  try {
+    const scoreData = await nhlGet(`/v1/score/${today}`);
+    const games = scoreData.games || [];
     if (!games.length) {
       console.log(`  🥅 NHL: no games on ${today}`);
       nhlGoalieCacheDate = today;
       return;
     }
 
-    let found = 0;
+    // Teams that played yesterday — second night of a back-to-back today.
+    const yesterday = new Date(new Date(`${today}T12:00:00Z`).getTime() - 864e5).toISOString().slice(0, 10);
+    const playedYesterday = new Set();
+    try {
+      const y = await nhlGet(`/v1/score/${yesterday}`);
+      for (const g of (y.games || [])) {
+        for (const side of ['homeTeam', 'awayTeam']) {
+          const n = teamNameOf(g[side]);
+          if (n) playedYesterday.add(n);
+        }
+      }
+    } catch (e) {
+      console.log(`  🥅 NHL: could not read yesterday's games (${e.message}) — back-to-back check skipped`);
+    }
+    const isB2B = (name) => [...playedYesterday].some(n => nameMatch(n, name));
+
+    let found = 0, backups = 0;
     for (const game of games) {
+      if (!game.id) continue;
+      let gc = null;
+      try {
+        await new Promise(r => setTimeout(r, 150));
+        const landing = await nhlGet(`/v1/gamecenter/${game.id}/landing`);
+        gc = landing?.matchup?.goalieComparison || null;
+      } catch (e) {
+        console.log(`  🥅 NHL game ${game.id}: landing unavailable (${e.message})`);
+      }
+      if (!gc) continue;
+
       for (const side of ['homeTeam', 'awayTeam']) {
-        const team = game[side];
-        if (!team) continue;
-        const teamName = team.name?.default || team.commonName?.default || team.placeName?.default || '';
-        if (!teamName) continue;
+        const teamName = teamNameOf(game[side]);
+        const leaders  = (gc[side]?.leaders || [])
+          .filter(l => Number.isFinite(parseFloat(l.savePctg)))
+          .sort((a, b) => (b.gamesPlayed || 0) - (a.gamesPlayed || 0));
+        if (!teamName || !leaders.length) continue;
 
-        const goalie = team.startingGoalie;
-        if (!goalie) {
-          console.log(`  🥅 ${teamName}: no starter confirmed yet`);
-          continue;
-        }
+        const b2b  = isB2B(teamName);
+        const pick = (b2b && leaders.length > 1) ? leaders[1] : leaders[0];
+        if (b2b && leaders.length > 1) backups++;
+        const fullName = (pick.name?.default
+          || `${pick.firstName?.default || ''} ${pick.lastName?.default || ''}`).trim();
 
-        const fullName = `${goalie.firstName?.default || ''} ${goalie.lastName?.default || ''}`.trim();
-        let savePct  = parseFloat(goalie.savePctg  || goalie.savePct || 0);
-        let gaa      = parseFloat(goalie.goalsAgainstAverage || goalie.gaa || 0);
-        let gamesP   = parseInt(goalie.gamesPlayed || 0);
-
-        // If stats not on starter object, fetch from player landing
-        if (!savePct && goalie.playerId) {
-          try {
-            await new Promise(r => setTimeout(r, 200));
-            const pRes = await fetch(`https://api-web.nhle.com/v1/player/${goalie.playerId}/landing`, {
-              headers: { 'User-Agent': 'TipsterEdge/1.0' }
-            });
-            if (pRes.ok) {
-              const pData = await pRes.json();
-              const seasonStats = pData.seasonTotals?.find(s =>
-                s.season === parseInt(`${currentSeason()}${currentSeason()+1}`) && s.gameTypeId === 2
-              );
-              savePct = parseFloat(seasonStats?.savePctg || pData.featuredStats?.regularSeason?.subSeason?.savePctg || 0);
-              gaa     = parseFloat(seasonStats?.goalsAgainstAverage || pData.featuredStats?.regularSeason?.subSeason?.goalsAgainstAvg || 0);
-              gamesP  = parseInt(seasonStats?.gamesPlayed || 0);
-            }
-          } catch(e) { /* silent */ }
-        }
-
-        nhlGoalieCache[teamName] = { starter: fullName, savePercent: savePct, gaa, gamesPlayed: gamesP, isConfirmed: true };
-        console.log(`  🥅 ${teamName}: ${fullName} (SV%: ${savePct.toFixed(3)}, GAA: ${gaa.toFixed(2)}, GP: ${gamesP})`);
+        nhlGoalieCache[teamName] = {
+          starter:     fullName,
+          savePercent: parseFloat(pick.savePctg) || 0,
+          gaa:         parseFloat(pick.gaa) || 0,
+          gamesPlayed: parseInt(pick.gamesPlayed || 0),
+          isConfirmed: false,
+          backToBack:  b2b,
+        };
+        console.log(`  🥅 ${teamName}: proj. ${fullName}${b2b ? ' (back-to-back → backup)' : ''} `
+          + `(SV%: ${(parseFloat(pick.savePctg) || 0).toFixed(3)}, GP: ${pick.gamesPlayed || 0})`);
         found++;
       }
     }
 
     nhlGoalieCacheDate = today;
-    console.log(`  🥅 NHL goalies loaded: ${found} confirmed starters for ${games.length} games`);
-  } catch(e) {
+    console.log(`  🥅 NHL goalies projected: ${found} teams across ${games.length} games `
+      + `(${backups} back-to-back backups)`);
+  } catch (e) {
     console.log(`  🥅 NHL goalie fetch failed: ${e.message} — model running without goalie data`);
   }
 }
@@ -1908,7 +1957,7 @@ function goalieQualityMultiplier(goalieName, teamName) {
 
   return {
     multiplier,
-    label: `${data.starter} (SV%: ${sv.toFixed(3)}, GAA: ${data.gaa.toFixed(2)})`,
+    label: `${data.isConfirmed ? '' : 'proj. '}${data.starter}${data.backToBack ? ' [B2B]' : ''} (SV%: ${sv.toFixed(3)}, GAA: ${data.gaa.toFixed(2)})`,
     savePercent: sv,
     gaa: data.gaa,
     isConfirmed: data.isConfirmed,
@@ -2156,6 +2205,70 @@ async function fetchNBAAllTeamStats() {
   nbaAllTeamsCacheDate = today;
   console.log(`  🏀 NBA team stats loaded: ${Object.keys(result).length} teams (season ${seasonStr})`);
   return result;
+}
+
+// ─── NBA CONTEXT: BACK-TO-BACKS AND INJURIES (v11.0) ─────────
+// Both from ESPN's public site API — no key, no subscription. Loaded once per
+// stats load, alongside the team stats.
+//
+// Back-to-back: a team that played yesterday is on the second night. The NBA
+// model had no rest input at all before v11; NBA_B2B_PENALTY_PTS is taken off
+// that team's expected margin. 2.0 points is a conventional figure, not one
+// fitted here — the v10 ledger is too small and too damaged to fit it on — so
+// treat it as a starting value to revisit once the v11 record has CLV data.
+//
+// Injuries: the count of players listed "Out" per team, written into the tip
+// notes only. It does not move the price, because a count says nothing about
+// who is out; it is recorded so the v11 record can show whether it should.
+const NBA_B2B_PENALTY_PTS = 2.0;
+const nbaContext = { date: '', playedYesterday: new Set(), outCount: {} };
+
+async function fetchNBAContext() {
+  const today = new Date().toLocaleDateString('en-CA', { timeZone: 'Europe/London' });
+  if (nbaContext.date === today) return;
+  const yesterday = new Date(new Date(`${today}T12:00:00Z`).getTime() - 864e5)
+    .toISOString().slice(0, 10).replace(/-/g, '');
+  const espn = 'https://site.web.api.espn.com/apis/site/v2/sports/basketball/nba';
+
+  const played = new Set();
+  try {
+    const r = await fetch(`${espn}/scoreboard?dates=${yesterday}`);
+    if (!r.ok) throw new Error(`HTTP ${r.status}`);
+    const j = await r.json();
+    for (const e of (j.events || [])) {
+      for (const c of (e.competitions?.[0]?.competitors || [])) {
+        if (c.team?.displayName) played.add(c.team.displayName);
+      }
+    }
+  } catch (e) {
+    console.log(`  🏀 NBA back-to-back check unavailable (${e.message}) — no rest adjustment today`);
+  }
+
+  const outCount = {};
+  try {
+    const r = await fetch(`${espn}/injuries`);
+    if (!r.ok) throw new Error(`HTTP ${r.status}`);
+    const j = await r.json();
+    for (const t of (j.injuries || [])) {
+      const name = t.displayName || t.team?.displayName || '';
+      if (!name) continue;
+      outCount[name] = (t.injuries || []).filter(i => /^out$/i.test(String(i.status || ''))).length;
+    }
+  } catch (e) {
+    console.log(`  🏀 NBA injury report unavailable (${e.message})`);
+  }
+
+  nbaContext.date = today;
+  nbaContext.playedYesterday = played;
+  nbaContext.outCount = outCount;
+  console.log(`  🏀 NBA context: ${played.size} teams played yesterday, `
+    + `injury lists for ${Object.keys(outCount).length} teams`);
+}
+
+function nbaTeamContext(teamName) {
+  const b2b = [...nbaContext.playedYesterday].some(n => nameMatch(n, teamName));
+  const key = Object.keys(nbaContext.outCount).find(n => nameMatch(n, teamName));
+  return { b2b, out: key ? nbaContext.outCount[key] : null };
 }
 
 async function fetchNBATeamStats(teamName) {
@@ -3370,9 +3483,15 @@ async function analyseNBAFixture(event, sport) {
     const awayOff = awayStats.ptsFor     / NBA_LEAGUE_AVG_PTS;
     const awayDef = awayStats.ptsAgainst / NBA_LEAGUE_AVG_PTS;
 
-    const homeExpected = homeOff * awayDef * NBA_LEAGUE_AVG_PTS + NBA_HOME_ADVANTAGE;
-    const awayExpected = awayOff * homeDef * NBA_LEAGUE_AVG_PTS;
+    // v11.0: second night of a back-to-back costs that team NBA_B2B_PENALTY_PTS.
+    const hCtx = nbaTeamContext(event.home_team);
+    const aCtx = nbaTeamContext(event.away_team);
+    const restAdj = (hCtx.b2b ? -NBA_B2B_PENALTY_PTS / 2 : 0) + (aCtx.b2b ? NBA_B2B_PENALTY_PTS / 2 : 0);
+    const homeExpected = homeOff * awayDef * NBA_LEAGUE_AVG_PTS + NBA_HOME_ADVANTAGE + restAdj;
+    const awayExpected = awayOff * homeDef * NBA_LEAGUE_AVG_PTS - restAdj;
     const expectedMargin = homeExpected - awayExpected;
+    const ctxNote = ` | Rest H:${hCtx.b2b ? 'B2B' : 'ok'} A:${aCtx.b2b ? 'B2B' : 'ok'}`
+      + ` | Out H:${hCtx.out ?? '?'} A:${aCtx.out ?? '?'}`;
     const homeWinP = winProbFromMargin(expectedMargin);
     const awayWinP = 1 - homeWinP;
 
@@ -3396,7 +3515,7 @@ async function analyseNBAFixture(event, sport) {
         modelProb: homeWinPS, trueImplied: market.trueHome, dataQualityTier: NBA_DATA_QUALITY_TIER,
         fairPrice: fairOdds(homeWinPS), bookOdds: market.homeOdds, bookmaker: market.homeBook,
         stake, conf, qualityScore: qs,
-        notes: `Expected: ${homeExpected.toFixed(1)}-${awayExpected.toFixed(1)} | Model: ${(homeWinPS*100).toFixed(1)}% | Fair: ${fairOdds(homeWinPS)} | Edge: ${edge >= 0 ? '+' : ''}${edge.toFixed(1)}%` };
+        notes: `Expected: ${homeExpected.toFixed(1)}-${awayExpected.toFixed(1)} | Model: ${(homeWinPS*100).toFixed(1)}% | Fair: ${fairOdds(homeWinPS)} | Edge: ${edge >= 0 ? '+' : ''}${edge.toFixed(1)}%${ctxNote}` };
       if (conf >= NBA_MIN_CONFIDENCE && fec) candidates.push(c);
     }
 
@@ -3415,7 +3534,7 @@ async function analyseNBAFixture(event, sport) {
         modelProb: awayWinPS, trueImplied: market.trueAway, dataQualityTier: NBA_DATA_QUALITY_TIER,
         fairPrice: fairOdds(awayWinPS), bookOdds: market.awayOdds, bookmaker: market.awayBook,
         stake, conf, qualityScore: qs,
-        notes: `Expected: ${homeExpected.toFixed(1)}-${awayExpected.toFixed(1)} | Model: ${(awayWinPS*100).toFixed(1)}% | Fair: ${fairOdds(awayWinPS)} | Edge: ${edge >= 0 ? '+' : ''}${edge.toFixed(1)}%` };
+        notes: `Expected: ${homeExpected.toFixed(1)}-${awayExpected.toFixed(1)} | Model: ${(awayWinPS*100).toFixed(1)}% | Fair: ${fairOdds(awayWinPS)} | Edge: ${edge >= 0 ? '+' : ''}${edge.toFixed(1)}%${ctxNote}` };
       if (conf >= NBA_MIN_CONFIDENCE && fec) candidates.push(c);
     }
 
@@ -3570,7 +3689,33 @@ function applyStrictRules(tip, existingBestOdds = null) {
   // throughout. This makes the code do what it already claimed.
   //
   // To go back to flat or confidence-based staking, replace this one line.
-  const stake = parseFloat(tip.stake);
+  // ── v11.0 staking band ────────────────────────────────────
+  // Measured on the ESPN-regraded v9.9/v10.0 record (811 tips, 3 Dec 2026),
+  // with the edge as stored (shrunk model minus de-vigged market, in points):
+  //
+  //     odds >= 1.35, edge  0-5 pts:   234 tips   ROI  -0.1%
+  //     odds >= 1.35, edge   >5 pts:   245 tips   ROI  -8.5%
+  //     what v10 actually staked:      229 tips   ROI  -9.9%
+  //
+  // The large edges were the model being wrong, not the market. So v11 stakes
+  // only where the model agrees with the market to within STAKE_EDGE_MAX_PP and
+  // still leans our way, and publishes everything else as insight. -0.1% is
+  // break-even, not profit: this removes the loss-maker, and the v11 record
+  // (judged on closing-line value) has to show whether anything beats the
+  // market from here.
+  //
+  // Flat stakes. Kelly sizes by how far the model disagrees with the price,
+  // which is the very quantity shown above to be anti-predictive.
+  if (!(edge > 0 && edge <= STAKE_EDGE_MAX_PP)) {
+    return {
+      ...tip,
+      stake:      0,
+      tier:       'insight',
+      is_short_price: false,
+      notes: (tip.notes || '') + ` | Outside staking band | Grade: ${grade} | Edge: ${edge >= 0 ? '+' : ''}${edge.toFixed(1)}%`,
+    };
+  }
+  const stake = FLAT_STAKE_UNITS;
   if (!Number.isFinite(stake) || stake <= 0) {
     // kellyStake returns 0 for degenerate input, and a tip that cannot be
     // sized is not a bet. Publish it as insight rather than inventing a stake.
@@ -4790,6 +4935,23 @@ async function updateStatsCache() {
     if (!cached || !cached.length) { console.error('❌ Stats cache row id=1 does not exist — published figures will not update'); return; }
 
     console.log(`📈 Stats: ${won}W/${lost}L | ${total > 0 ? (won/total*100).toFixed(1) : 0}% | ${pl >= 0 ? '+' : ''}${pl.toFixed(2)}u`);
+
+    // v11.0 KPI: closing-line value on staked tips. Advised price over the
+    // captured closing price; above 1.000 means we beat the close on average.
+    // Profit takes thousands of bets to read; CLV reads in about 150.
+    try {
+      const clvRows = await selectAll('tips', 'advised_odds, odds, closing_odds, stake',
+        q => q.in('status', ['won', 'lost']).gt('stake', 0).not('closing_odds', 'is', null));
+      const ratios = clvRows
+        .map(r => parseFloat(r.advised_odds ?? r.odds) / parseFloat(r.closing_odds))
+        .filter(Number.isFinite);
+      if (ratios.length) {
+        const avg  = ratios.reduce((a, b) => a + b, 0) / ratios.length;
+        const beat = ratios.filter(x => x > 1).length / ratios.length;
+        console.log(`📏 CLV: ${ratios.length} staked tips | avg price/close ${avg.toFixed(4)} `
+          + `| beat the close ${(beat * 100).toFixed(1)}%`);
+      }
+    } catch (e) { console.error('CLV summary failed:', e.message); }
   } catch(e) { console.error('Stats cache error:', e.message); }
 }
 
